@@ -1,0 +1,150 @@
+# IS42 white-label: ONE repository builds a separate app for EVERY ISP in isps/<code>/ (own name, icon, app id and
+# server) and publishes the updates to your central channel. Each app updates only from there, and only with an APK
+# signed by that ISP's own key -- which lives only in this repository's secrets.
+#
+# Settings → Secrets and variables → Actions:
+#   Secrets   KEY_<CODE>      that ISP's signing key (the first build makes one: download "signing-key-<code>" and save it)
+#             KEYPASS_<CODE>  optional password for it (default "starapp")
+#             UPDATES_TOKEN   a GitHub token that may write releases to UPDATES_REPO (fine-grained: Contents read/write)
+#   Variables UPDATES_REPO    e.g. your-name/star-app-updates (a PUBLIC repository that only holds the APK files)
+# An app whose key was just made is built (download it from the run) but NOT published: save the key first, then run again.
+name: Build all ISP apps
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Only this ISP folder (empty = every ISP)"
+        required: false
+        default: ""
+      notes:
+        description: "What is new (customers see it)"
+        required: false
+        default: ""
+  push:
+    branches: [main, master]
+    paths: ["app/**", "isps/**", "tools/**", "*.gradle.kts", "gradle.properties", ".github/workflows/build-all.yml"]
+permissions:
+  contents: read
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      isps: ${{ steps.l.outputs.isps }}
+    steps:
+      - uses: actions/checkout@v4
+      # the app may sit at the top of the repository or in a customer-app/ folder: either way, build from the top
+      - name: Find the app folder
+        run: |
+          # zips uploaded straight to the repository are opened here: customer-app.zip (the app) and app-kit-*.zip (from STAR)
+          if [ ! -f settings.gradle.kts ] && [ ! -d customer-app ] && ls customer-app*.zip >/dev/null 2>&1; then unzip -oq "$(ls -t customer-app*.zip | head -1)"; echo "opened $(ls -t customer-app*.zip | head -1)"; fi
+          for k in app-kit-*.zip; do [ -f "$k" ] && unzip -oq "$k" && echo "opened $k"; done
+          if [ ! -f settings.gradle.kts ] && [ -f customer-app/settings.gradle.kts ]; then cp -a customer-app/. . ; echo "app folder: customer-app/"; fi
+          [ -f settings.gradle.kts ] || { echo "::error::settings.gradle.kts not found: put the app's files at the top of the repository or in a folder named customer-app"; exit 1; }
+      - id: l
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+        run: |
+          L=$(for d in isps/*/; do c=$(basename "$d"); case "$c" in _*) continue;; esac
+                [ -f "$d/isp.json" ] || continue; [ -z "$ONLY" ] || [ "$ONLY" = "$c" ] || continue; echo "$c"; done | jq -R . | jq -sc .)
+          if [ "$L" = "[]" ]; then echo "::notice::No ISP folder yet (isps/<code>/isp.json; folders starting with _ are skipped) — nothing to build"; fi
+          echo "isps=$L" >> "$GITHUB_OUTPUT"; echo "Building: $L"
+
+  apk:
+    needs: list
+    if: needs.list.outputs.isps != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        isp: ${{ fromJson(needs.list.outputs.isps) }}
+    steps:
+      - uses: actions/checkout@v4
+      # the app may sit at the top of the repository or in a customer-app/ folder: either way, build from the top
+      - name: Find the app folder
+        run: |
+          # zips uploaded straight to the repository are opened here: customer-app.zip (the app) and app-kit-*.zip (from STAR)
+          if [ ! -f settings.gradle.kts ] && [ ! -d customer-app ] && ls customer-app*.zip >/dev/null 2>&1; then unzip -oq "$(ls -t customer-app*.zip | head -1)"; echo "opened $(ls -t customer-app*.zip | head -1)"; fi
+          for k in app-kit-*.zip; do [ -f "$k" ] && unzip -oq "$k" && echo "opened $k"; done
+          if [ ! -f settings.gradle.kts ] && [ -f customer-app/settings.gradle.kts ]; then cp -a customer-app/. . ; echo "app folder: customer-app/"; fi
+          [ -f settings.gradle.kts ] || { echo "::error::settings.gradle.kts not found: put the app's files at the top of the repository or in a folder named customer-app"; exit 1; }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: ISP settings and icon
+        id: isp
+        run: python3 -m pip install --quiet pillow && python3 tools/apply-isp.py "isps/${{ matrix.isp }}"
+      - name: Signing key (this ISP's own)
+        id: key
+        env:
+          KS: ${{ secrets[format('KEY_{0}', matrix.isp)] }}
+          PW: ${{ secrets[format('KEYPASS_{0}', matrix.isp)] }}
+          CODE: ${{ matrix.isp }}
+        run: |
+          PASS="${PW:-starapp}"
+          if [ -n "$KS" ]; then echo "$KS" | base64 -d > "$RUNNER_TEMP/k.jks"; echo "new=no" >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -keystore "$RUNNER_TEMP/k.jks" -storepass "$PASS" -keypass "$PASS" -alias star -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=${{ steps.isp.outputs.name }} customer app"
+            mkdir -p key; base64 -w0 "$RUNNER_TEMP/k.jks" > "key/KEY_${CODE^^}.txt"
+            printf 'Save the whole text of this file as a repository secret named KEY_%s.\nKeep a copy safe: every future update of this ISP app must be signed with it.\nThis first build was NOT published to the update channel.\n' "${CODE^^}" > key/README.txt
+            echo "new=yes" >> "$GITHUB_OUTPUT"; echo "::warning::$CODE: new signing key made — save it as secret KEY_${CODE^^} (download signing-key-$CODE), then run again"
+          fi
+          echo "pass=$PASS" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          UPDATE_URL: ${{ vars.UPDATES_REPO && format('https://github.com/{0}/releases/latest/download', vars.UPDATES_REPO) || '' }}
+        run: >
+          gradle :app:assembleRelease :remote:assembleRelease -PstarUrl="${{ steps.isp.outputs.server }}" -PispName="${{ steps.isp.outputs.name }}"
+          -PappId="${{ steps.isp.outputs.appId }}" -PispCode="${{ steps.isp.outputs.ispCode }}" -Preseller="${{ steps.isp.outputs.reseller }}" -PupdateUrl="$UPDATE_URL" -PsignStore="$RUNNER_TEMP/k.jks" -PsignPass="${{ steps.key.outputs.pass }}"
+      - name: Describe the APK
+        env:
+          APP_ID: ${{ steps.isp.outputs.appId }}
+          NAME: ${{ steps.isp.outputs.name }}
+          NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          mkdir -p out; cp app/build/outputs/apk/release/app-release.apk "out/$APP_ID.apk"
+          B=$("$BT/aapt" dump badging "out/$APP_ID.apk" | head -1)
+          VC=$(echo "$B" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p"); VN=$(echo "$B" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          SIG=$("$BT/apksigner" verify --print-certs "out/$APP_ID.apk" | grep -m1 'SHA-256 digest' | awk '{print $NF}' | tr a-f A-F | sed 's/../&:/g; s/:$//')
+          jq -n --arg appId "$APP_ID" --arg name "$NAME" --argjson versionCode "$VC" --arg versionName "$VN" --arg sha256 "$(sha256sum "out/$APP_ID.apk" | cut -d' ' -f1)" \
+            --argjson size "$(stat -c%s "out/$APP_ID.apk")" --arg signer "$SIG" --arg notes "$NOTES" --arg built "$(date -u +%FT%TZ)" \
+            '{appId:$appId,name:$name,versionCode:$versionCode,versionName:$versionName,sha256:$sha256,size:$size,signer:$signer,notes:$notes,built:$built}' > "out/$APP_ID.json"
+          cat "out/$APP_ID.json"
+          # IS57: the optional "Remote help" app (id = app id + ".remote"), same key, published next to the main app
+          RID="$APP_ID.remote"; cp remote/build/outputs/apk/release/remote-release.apk "out/$RID.apk"
+          RB=$("$BT/aapt" dump badging "out/$RID.apk" | head -1)
+          RVC=$(echo "$RB" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p"); RVN=$(echo "$RB" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          jq -n --arg appId "$RID" --arg name "$NAME Remote Help" --argjson versionCode "$RVC" --arg versionName "$RVN" --arg sha256 "$(sha256sum "out/$RID.apk" | cut -d' ' -f1)" \
+            --argjson size "$(stat -c%s "out/$RID.apk")" --arg signer "$SIG" --arg built "$(date -u +%FT%TZ)" \
+            '{appId:$appId,name:$name,versionCode:$versionCode,versionName:$versionName,sha256:$sha256,size:$size,signer:$signer,built:$built}' > "out/$RID.json"
+          if [ "${{ steps.key.outputs.new }}" = "no" ]; then touch out/publish; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: "apk-${{ matrix.isp }}", path: out/ }
+      - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.new == 'yes'
+        with: { name: "signing-key-${{ matrix.isp }}", path: key/ }
+
+  publish:
+    needs: apk
+    if: ${{ always() && vars.UPDATES_REPO != '' && needs.apk.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { pattern: "apk-*", path: dl }
+      - name: Publish to the central update channel
+        env:
+          GH_TOKEN: ${{ secrets.UPDATES_TOKEN }}
+          R: ${{ vars.UPDATES_REPO }}
+          NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::warning::secret UPDATES_TOKEN is missing — nothing published"; exit 0; fi
+          mkdir -p pub old
+          for d in dl/apk-*; do if [ -f "$d/publish" ]; then cp "$d"/*.apk "$d"/*.json pub/; fi; done
+          if [ -z "$(ls pub)" ]; then echo "::warning::no app to publish (new keys only?)"; exit 0; fi
+          # keep the apps that were not rebuilt this time: "latest" must hold every ISP's files
+          gh release download --repo "$R" --dir old 2>/dev/null || true
+          for f in old/*; do [ -e "$f" ] && [ ! -e "pub/$(basename "$f")" ] && cp "$f" pub/; done
+          TAG="apps-$(date -u +%Y%m%d-%H%M)-${{ github.run_number }}"
+          gh release create "$TAG" pub/* --repo "$R" --title "$TAG" --notes "${NOTES:-App update}" --latest
+          echo "Published:"; ls -la pub
